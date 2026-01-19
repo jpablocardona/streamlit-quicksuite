@@ -1,0 +1,462 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Infraestructura para aplicacion de carga de PDFs - S3 y DynamoDB con tagging'
+
+Parameters:
+  BucketName:
+    Type: String
+    Default: pdf-upload-bucket
+  
+  TableName:
+    Type: String
+    Default: pdf-uploads
+
+Resources:
+  # Bucket S3 para almacenar PDFs
+  PDFBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${BucketName}-${AWS::AccountId}'
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      Tags:
+        - Key: Name
+          Value: PDF Upload Bucket
+        - Key: Environment
+          Value: Production
+        - Key: Version
+          Value: '1.1'
+
+  # Tabla DynamoDB para registros
+  PDFUploadsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Ref TableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: upload_id
+          AttributeType: S
+        - AttributeName: upload_timestamp
+          AttributeType: S
+      KeySchema:
+        - AttributeName: upload_id
+          KeyType: HASH
+        - AttributeName: upload_timestamp
+          KeyType: RANGE
+      Tags:
+        - Key: Name
+          Value: PDF Uploads Table
+        - Key: Environment
+          Value: Production
+
+  # Usuario IAM para la aplicacion
+  AppUser:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub '${AWS::StackName}-app-user'
+      Tags:
+        - Key: Name
+          Value: PDF Upload App User
+
+  # Politica para acceso a S3
+  S3AccessPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub '${AWS::StackName}-s3-access-policy'
+      Users:
+        - !Ref AppUser
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - s3:PutObject
+              - s3:GetObject
+              - s3:ListBucket
+              - s3:DeleteObject
+              - s3:PutObjectTagging
+              - s3:GetObjectTagging
+            Resource:
+              - !GetAtt PDFBucket.Arn
+              - !Sub '${PDFBucket.Arn}/*'
+
+  # Politica para acceso a DynamoDB
+  DynamoDBAccessPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub '${AWS::StackName}-dynamodb-access'
+      Users:
+        - !Ref AppUser
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - dynamodb:PutItem
+              - dynamodb:GetItem
+              - dynamodb:Query
+              - dynamodb:Scan
+              - dynamodb:UpdateItem
+              - dynamodb:DeleteItem
+            Resource:
+              - !GetAtt PDFUploadsTable.Arn
+
+  # Lambda Function para procesar archivos en outputs/
+  ProcessPDFLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-process-pdf-lambda'
+      Runtime: python3.9
+      Handler: index.lambda_handler
+      Role: !GetAtt ProcessPDFLambdaRole.Arn
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import urllib.parse
+          from datetime import datetime
+          import os
+          import traceback
+
+          # Inicializar cliente DynamoDB
+          dynamodb = boto3.resource('dynamodb')
+          table_name = os.environ['DYNAMODB_TABLE_NAME']
+          table = dynamodb.Table(table_name)
+
+          def lambda_handler(event, context):
+              """
+              Lambda function que se ejecuta cuando se crea un archivo en S3.
+              Actualiza el estado en DynamoDB cuando se detecta un PDF en outputs/
+              """
+              
+              print(f"🚀 Lambda iniciado. Evento recibido: {json.dumps(event, indent=2)}")
+              
+              try:
+                  # Procesar cada registro del evento S3
+                  for record in event['Records']:
+                      # Obtener información del objeto S3
+                      bucket_name = record['s3']['bucket']['name']
+                      object_key = urllib.parse.unquote_plus(record['s3']['object']['key'])
+                      event_name = record['eventName']
+                      
+                      print(f"📝 Procesando evento: {event_name} para objeto: {object_key}")
+                      
+                      # Verificar que sea un evento de creación de objeto
+                      if not event_name.startswith('ObjectCreated'):
+                          print(f"⏭️ Evento ignorado: {event_name}")
+                          continue
+                      
+                      # Verificar que el archivo esté en la carpeta outputs/
+                      if not object_key.startswith('outputs/'):
+                          print(f"⏭️ Archivo no está en outputs/: {object_key}")
+                          continue
+                      
+                      # Verificar que sea un archivo PDF
+                      if not object_key.lower().endswith('.pdf'):
+                          print(f"⏭️ Archivo no es PDF: {object_key}")
+                          continue
+                      
+                      # Extraer el nombre del archivo sin extensión (que es el upload_id)
+                      filename = os.path.basename(object_key)
+                      upload_id = os.path.splitext(filename)[0]
+                      
+                      print(f"🔍 Procesando archivo: {filename}, upload_id extraído: {upload_id}")
+                      
+                      # Actualizar el registro en DynamoDB
+                      success, error_msg = update_dynamodb_record(upload_id, object_key, bucket_name)
+                      
+                      if success:
+                          print(f"✅ Registro actualizado exitosamente para upload_id: {upload_id}")
+                      else:
+                          print(f"❌ Error al actualizar registro para upload_id: {upload_id} - Error: {error_msg}")
+                  
+                  return {
+                      'statusCode': 200,
+                      'body': json.dumps({
+                          'message': 'Procesamiento completado',
+                          'processed_records': len(event['Records'])
+                      })
+                  }
+                  
+              except Exception as e:
+                  error_msg = f"❌ Error en lambda_handler: {str(e)}"
+                  print(error_msg)
+                  print(f"🔍 Traceback: {traceback.format_exc()}")
+                  return {
+                      'statusCode': 500,
+                      'body': json.dumps({
+                          'error': str(e),
+                          'traceback': traceback.format_exc()
+                      })
+                  }
+
+          def update_dynamodb_record(upload_id, output_s3_key, bucket_name):
+              """
+              Actualiza el registro en DynamoDB con la nueva información del archivo procesado
+              """
+              try:
+                  print(f"🔍 Iniciando actualización para upload_id: {upload_id}")
+                  
+                  # Obtener el timestamp actual
+                  current_timestamp = datetime.now().isoformat()
+                  print(f"📅 Timestamp actual: {current_timestamp}")
+                  
+                  # Buscar el registro por upload_id
+                  print(f"🔍 Buscando registro en tabla: {table_name}")
+                  response = table.query(
+                      KeyConditionExpression=boto3.dynamodb.conditions.Key('upload_id').eq(upload_id)
+                  )
+                  
+                  print(f"📊 Respuesta de query: {json.dumps(response, indent=2, default=str)}")
+                  
+                  if not response['Items']:
+                      error_msg = f"❌ No se encontró registro con upload_id: {upload_id}"
+                      print(error_msg)
+                      return False, error_msg
+                  
+                  # Tomar el primer registro (debería ser único)
+                  existing_record = response['Items'][0]
+                  upload_timestamp = existing_record['upload_timestamp']
+                  
+                  print(f"📝 Registro encontrado: upload_id={upload_id}, upload_timestamp={upload_timestamp}")
+                  print(f"📝 Registro completo: {json.dumps(existing_record, indent=2, default=str)}")
+                  
+                  # Actualizar el registro
+                  print(f"🔄 Actualizando registro con:")
+                  print(f"   - status: processed")
+                  print(f"   - output_s3_key: {output_s3_key}")
+                  print(f"   - output_bucket_name: {bucket_name}")
+                  print(f"   - processed_timestamp: {current_timestamp}")
+                  
+                  update_response = table.update_item(
+                      Key={
+                          'upload_id': upload_id,
+                          'upload_timestamp': upload_timestamp
+                      },
+                      UpdateExpression="""
+                          SET #status = :status,
+                              output_s3_key = :output_s3_key,
+                              output_bucket_name = :output_bucket_name,
+                              processed_timestamp = :processed_timestamp,
+                              last_updated = :last_updated
+                      """,
+                      ExpressionAttributeNames={
+                          '#status': 'status'  # 'status' es una palabra reservada en DynamoDB
+                      },
+                      ExpressionAttributeValues={
+                          ':status': 'processed',
+                          ':output_s3_key': output_s3_key,
+                          ':output_bucket_name': bucket_name,
+                          ':processed_timestamp': current_timestamp,
+                          ':last_updated': current_timestamp
+                      },
+                      ReturnValues='ALL_NEW'
+                  )
+                  
+                  print(f"✅ Actualización exitosa. Respuesta: {json.dumps(update_response, indent=2, default=str)}")
+                  print(f"✅ Registro actualizado: {upload_id} -> status: processed")
+                  return True, None
+                  
+              except Exception as e:
+                  error_msg = f"❌ Error al actualizar DynamoDB: {str(e)}"
+                  print(error_msg)
+                  print(f"🔍 Traceback: {traceback.format_exc()}")
+                  return False, error_msg
+      Environment:
+        Variables:
+          DYNAMODB_TABLE_NAME: !Ref PDFUploadsTable
+      Timeout: 60
+      Tags:
+        - Key: Name
+          Value: Process PDF Lambda
+
+  # IAM Role para el Lambda
+  ProcessPDFLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-lambda-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:Query
+                  - dynamodb:UpdateItem
+                  - dynamodb:GetItem
+                Resource:
+                  - !GetAtt PDFUploadsTable.Arn
+
+  # Permiso para que S3 invoque el Lambda
+  LambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ProcessPDFLambda
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !GetAtt PDFBucket.Arn
+
+  # Configuración de notificación S3 (se debe hacer manualmente o con Custom Resource)
+  # Nota: CloudFormation no puede configurar notificaciones S3 directamente en buckets existentes
+  # Se debe hacer después del despliegue
+
+  # IAM Role for S3 Connector
+  S3ConnectorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: s3_connector_quicksuite
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - quicksight-test.amazonaws.com
+                - quicksight.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: S3ConnectorPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:*
+                Resource:
+                  - !GetAtt PDFBucket.Arn
+                  - !Sub '${PDFBucket.Arn}/*'
+
+  # IAM Role para Bedrock Connector (QuickSight)
+  BedrockConnectorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-bedrock-connector-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - quicksight.amazonaws.com
+                - quicksight-test.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: BedrockInvokePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                  - bedrock:ListFoundationModels
+                  - bedrock:GetFoundationModel
+                Resource: '*'
+        - PolicyName: BedrockS3AccessPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource:
+                  - !GetAtt PDFBucket.Arn
+                  - !Sub '${PDFBucket.Arn}/*'
+      Tags:
+        - Key: Name
+          Value: Bedrock Connector Role for QuickSight
+
+  # Politica para acceso a Bedrock desde AppUser
+  BedrockAccessPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub '${AWS::StackName}-bedrock-access'
+      Users:
+        - !Ref AppUser
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - bedrock:InvokeModel
+              - bedrock:InvokeModelWithResponseStream
+              - bedrock:ListFoundationModels
+              - bedrock:GetFoundationModel
+            Resource: '*'
+
+  # Access Key para el usuario
+  AppUserAccessKey:
+    Type: AWS::IAM::AccessKey
+    Properties:
+      UserName: !Ref AppUser
+
+Outputs:
+  BucketName:
+    Description: Nombre del bucket S3
+    Value: !Ref PDFBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-BucketName'
+
+  BucketArn:
+    Description: ARN del bucket S3
+    Value: !GetAtt PDFBucket.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-BucketArn'
+
+  TableName:
+    Description: Nombre de la tabla DynamoDB
+    Value: !Ref PDFUploadsTable
+    Export:
+      Name: !Sub '${AWS::StackName}-TableName'
+
+  TableArn:
+    Description: ARN de la tabla DynamoDB
+    Value: !GetAtt PDFUploadsTable.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-TableArn'
+
+  AccessKeyId:
+    Description: Access Key ID para la aplicacion
+    Value: !Ref AppUserAccessKey
+
+  SecretAccessKey:
+    Description: Secret Access Key para la aplicacion (guardar de forma segura)
+    Value: !GetAtt AppUserAccessKey.SecretAccessKey
+
+  BedrockConnectorRoleArn:
+    Description: ARN del rol para Bedrock
+    Value: !GetAtt BedrockConnectorRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-BedrockRoleArn'
+
+  ProcessPDFLambdaArn:
+    Description: ARN del Lambda para procesar PDFs
+    Value: !GetAtt ProcessPDFLambda.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-LambdaArn'
+
+  ProcessPDFLambdaName:
+    Description: Nombre del Lambda para procesar PDFs
+    Value: !Ref ProcessPDFLambda
+    Export:
+      Name: !Sub '${AWS::StackName}-LambdaName'
